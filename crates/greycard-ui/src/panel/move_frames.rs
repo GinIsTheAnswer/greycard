@@ -161,29 +161,24 @@ fn sources_allowed(st: &State, frames: &[PathBuf]) -> Result<(), String> {
 /// Check that `dest` is allowed as a move destination: never inside an
 /// archive root, and when library roots are configured, always inside one
 /// of the non-archive roots so moved frames stay in the library with their
-/// catalog rows. `dest` is judged by the folder it resolves to, so a link
-/// inside a root that leads out of the library is refused, and a `dest`
-/// that cannot be resolved is refused too.
+/// catalog rows. An archive path, as written or resolved, is refused. For
+/// the library, `dest` is judged by the folder it resolves to, so a link
+/// inside a root that leads out of the library is refused. A `dest` that
+/// cannot be resolved (some Windows drives that are there do not) is
+/// judged as written; a missing folder is refused by the move itself.
 fn dest_allowed(st: &State, dest: &Path) -> Result<(), String> {
-    let dest_c = match dunce::canonicalize(dest) {
-        Ok(d) => d,
-        Err(e) => {
-            tracing::warn!("move destination {}: {e}", dest.display());
-            return Err(tr!("not moved: that folder cannot be read; see the log"));
-        }
-    };
     let archives = st.views.library.roots.archives();
-    if resolved(archives)
-        .iter()
-        .any(|(_, rc)| dest_c.starts_with(rc))
-    {
+    if under(dest, &resolved(archives)) {
         return Err(tr!("frames cannot be moved into an archive root"));
     }
     let roots = st.views.library.roots.list();
     if !roots.is_empty() {
-        let in_root = resolved(roots)
-            .iter()
-            .any(|(r, rc)| !archives.contains(r) && dest_c.starts_with(rc));
+        let dest_c = dunce::canonicalize(dest).unwrap_or_else(|_| dest.to_path_buf());
+        // A resolved path holds no link, so it starts with a root as
+        // written only when it is really in it.
+        let in_root = resolved(roots).iter().any(|(r, rc)| {
+            !archives.contains(r) && (dest_c.starts_with(rc) || dest_c.starts_with(r))
+        });
         if !in_root {
             return Err(tr!("destination is outside the library roots"));
         }
@@ -1439,10 +1434,15 @@ mod tests {
             dest_allowed(&st, &lib.join("vault")),
             Err("frames cannot be moved into an archive root".to_string())
         );
-        // A folder that cannot be resolved.
+        // A folder that cannot be resolved is judged as written.
+        assert_eq!(dest_allowed(&st, &lib.join("gone")), Ok(()));
         assert_eq!(
-            dest_allowed(&st, &lib.join("gone")),
-            Err("not moved: that folder cannot be read; see the log".to_string())
+            dest_allowed(&st, &root.join("gone")),
+            Err("destination is outside the library roots".to_string())
+        );
+        assert_eq!(
+            dest_allowed(&st, &archive.join("gone")),
+            Err("frames cannot be moved into an archive root".to_string())
         );
         // A real folder in the root, and one reached through a link to it.
         assert_eq!(dest_allowed(&st, &lib.join("sub")), Ok(()));
@@ -1450,8 +1450,11 @@ mod tests {
             dest_allowed(&st, &root.join("lib-link").join("sub")),
             Ok(())
         );
-        // A link inside the archive that leads back into the root.
-        assert_eq!(dest_allowed(&st, &archive.join("back")), Ok(()));
+        // A link inside the archive is an archive path, wherever it leads.
+        assert_eq!(
+            dest_allowed(&st, &archive.join("back")),
+            Err("frames cannot be moved into an archive root".to_string())
+        );
 
         drop(st);
         greycard_core::testing::remove_dir_retry(&root);
